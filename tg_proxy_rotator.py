@@ -5,6 +5,7 @@ import time
 import schedule
 import sys
 import os
+import re
 import socket
 import threading
 from urllib.parse import urlparse, parse_qs
@@ -36,14 +37,26 @@ CACHE_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "TG-Proxy-R
 CACHE_FILE = CACHE_DIR / "proxies_cache.txt"
 
 
+IPV4_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
+
+
+def is_ip_address(host: str) -> bool:
+    return bool(IPV4_RE.match(host)) or ":" in host  # IPv4 или IPv6
+
+
 def normalize_proxy_url(url: str) -> str | None:
-    """Приводит https://t.me/proxy?... к tg://proxy?... формату."""
+    """Приводит https://t.me/proxy?... к tg://proxy?... и отфильтровывает IP-прокси."""
     url = url.strip()
     if url.startswith("tg://proxy"):
-        return url
-    if url.startswith("https://t.me/proxy?"):
-        return "tg://proxy?" + url.split("?", 1)[1]
-    return None
+        candidate = url
+    elif url.startswith("https://t.me/proxy?"):
+        candidate = "tg://proxy?" + url.split("?", 1)[1]
+    else:
+        return None
+    hp = parse_host_port(candidate)
+    if hp and is_ip_address(hp[0]):
+        return None
+    return candidate
 
 
 def fetch_url_with_retry(url: str) -> str | None:
@@ -167,36 +180,96 @@ BUTTON_TITLES = [
     "Connect", "Подключиться", "CONNECT",
 ]
 
+NOT_AVAILABLE_MARKERS = [
+    "not available", "недоступен", "недоступно",
+    "checking", "проверка",
+]
+AVAILABLE_MARKERS = ["available", "доступен", "доступно"]
+STATUS_WAIT_SECONDS = 6
 
-def click_connect_in_telegram(timeout: int = CONNECT_BUTTON_TIMEOUT) -> bool:
+
+def find_proxy_dialog():
+    """Возвращает окно диалога подтверждения прокси Telegram, если открыто."""
+    try:
+        desktop = Desktop(backend="uia")
+        for win in desktop.windows():
+            try:
+                for btn_title in BUTTON_TITLES:
+                    btn = win.child_window(title=btn_title, control_type="Button")
+                    if btn.exists(timeout=0.1):
+                        return win, btn
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return None, None
+
+
+def read_dialog_status(win) -> str:
+    """Собирает весь текст из диалога — там будет 'Available' / 'Not Available'."""
+    parts: list[str] = []
+    try:
+        for elem in win.descendants():
+            try:
+                t = elem.window_text()
+                if t:
+                    parts.append(t)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return " ".join(parts).lower()
+
+
+def close_dialog(win):
+    try:
+        win.set_focus()
+        time.sleep(0.2)
+        from pywinauto.keyboard import send_keys
+        send_keys("{ESC}")
+    except Exception:
+        pass
+
+
+def try_connect_proxy(timeout: int = CONNECT_BUTTON_TIMEOUT) -> str:
     """
-    Ищет кнопку подключения прокси среди всех окон рабочего стола.
+    Ждёт появления диалога, читает статус, нажимает Connect если доступен.
+    Возвращает: 'ok' / 'unavailable' / 'no_dialog'
     """
     deadline = time.time() + timeout
+    win = btn = None
     while time.time() < deadline:
-        try:
-            desktop = Desktop(backend="uia")
-            windows = list(desktop.windows())
-            for win in windows:
-                try:
-                    title = win.window_text() or ""
-                except Exception:
-                    title = ""
-                for btn_title in BUTTON_TITLES:
-                    try:
-                        btn = win.child_window(title=btn_title, control_type="Button")
-                        if btn.exists(timeout=0.2):
-                            btn.click_input()
-                            print(f"Нажата «{btn_title}» (окно: «{title}»)")
-                            return True
-                    except Exception:
-                        continue
-        except Exception:
-            pass
-        time.sleep(0.5)
+        win, btn = find_proxy_dialog()
+        if win is not None:
+            break
+        time.sleep(0.4)
 
-    print("Диалог подтверждения не найден")
-    return False
+    if win is None:
+        print("Диалог не появился")
+        return "no_dialog"
+
+    status_deadline = time.time() + STATUS_WAIT_SECONDS
+    while time.time() < status_deadline:
+        text = read_dialog_status(win)
+        if any(m in text for m in NOT_AVAILABLE_MARKERS):
+            if "checking" in text or "проверка" in text:
+                time.sleep(0.5)
+                continue
+            print("  Status: Not Available — пропускаю")
+            close_dialog(win)
+            time.sleep(0.5)
+            return "unavailable"
+        if any(m in text for m in AVAILABLE_MARKERS):
+            break
+        time.sleep(0.4)
+
+    try:
+        btn.click_input()
+        print("  Status: Available — подключаюсь")
+        return "ok"
+    except Exception as e:
+        print(f"  Ошибка клика: {e}")
+        return "no_dialog"
 
 
 def rotate_proxy():
@@ -220,11 +293,11 @@ def rotate_proxy():
         print(f"\nПопытка {i}/{MAX_RETRIES}: {proxy}")
         open_proxy_link(proxy)
 
-        if click_connect_in_telegram():
+        result = try_connect_proxy()
+        if result == "ok":
             print("Прокси успешно активирован!")
             return
-
-        time.sleep(1)
+        time.sleep(0.5)
 
     print("Не удалось активировать ни один прокси")
 

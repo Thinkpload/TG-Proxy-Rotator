@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(rm -f dist/TG-Proxy-Rotator.exe)",
+      "Bash(pyinstaller --onefile --console --name TG-Proxy-Rotator tg_proxy_rotator.py)"
+    ]
+  }
+}
